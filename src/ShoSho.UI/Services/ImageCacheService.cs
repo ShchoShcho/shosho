@@ -3,11 +3,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using ShoSho.Core.Services;
 
 namespace ShoSho.UI.Services
 {
@@ -34,42 +34,7 @@ namespace ShoSho.UI.Services
 
         public static bool IsSafeImageUrl(string? url)
         {
-            if (string.IsNullOrWhiteSpace(url))
-            {
-                return false;
-            }
-
-            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
-            {
-                return false;
-            }
-
-            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            string host = uri.DnsSafeHost.Trim().TrimEnd('.');
-            if (string.IsNullOrWhiteSpace(host))
-            {
-                return false;
-            }
-
-            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
-                host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(host, "local", StringComparison.OrdinalIgnoreCase) ||
-                host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            if (IPAddress.TryParse(host, out var ipAddress) && IsBlockedIpAddress(ipAddress))
-            {
-                return false;
-            }
-
-            return true;
+            return InputValidator.IsSafeExternalHttpUrl(url);
         }
 
         public static bool IsAllowedContentType(string? mediaType)
@@ -294,89 +259,6 @@ namespace ShoSho.UI.Services
                 or HttpStatusCode.SeeOther
                 or HttpStatusCode.TemporaryRedirect
                 or HttpStatusCode.PermanentRedirect;
-        }
-
-        private static bool IsBlockedIpAddress(IPAddress ipAddress)
-        {
-            if (ipAddress.IsIPv4MappedToIPv6)
-            {
-                ipAddress = ipAddress.MapToIPv4();
-            }
-
-            if (IPAddress.IsLoopback(ipAddress) ||
-                ipAddress.Equals(IPAddress.Any) ||
-                ipAddress.Equals(IPAddress.IPv6Any) ||
-                ipAddress.Equals(IPAddress.Broadcast) ||
-                ipAddress.Equals(IPAddress.None))
-            {
-                return true;
-            }
-
-            byte[] bytes = ipAddress.GetAddressBytes();
-
-            if (ipAddress.AddressFamily == AddressFamily.InterNetwork && bytes.Length == 4)
-            {
-                // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (private), 127.0.0.0/8 (loopback)
-                if (bytes[0] == 0 || bytes[0] == 10 || bytes[0] == 127)
-                {
-                    return true;
-                }
-
-                // 100.64.0.0/10 (shared address space / CGNAT)
-                if (bytes[0] == 100 && (bytes[1] & 0xC0) == 64)
-                {
-                    return true;
-                }
-
-                // 169.254.0.0/16 (link-local / cloud metadata)
-                if (bytes[0] == 169 && bytes[1] == 254)
-                {
-                    return true;
-                }
-
-                // 172.16.0.0/12 (private)
-                if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-                {
-                    return true;
-                }
-
-                // 192.168.0.0/16 (private)
-                if (bytes[0] == 192 && bytes[1] == 168)
-                {
-                    return true;
-                }
-
-                // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved)
-                if (bytes[0] >= 224)
-                {
-                    return true;
-                }
-
-                return false;
-            }
-
-            if (ipAddress.AddressFamily == AddressFamily.InterNetworkV6 && bytes.Length == 16)
-            {
-                // fc00::/7 (unique local address)
-                if ((bytes[0] & 0xFE) == 0xFC)
-                {
-                    return true;
-                }
-
-                // fe80::/10 (link-local)
-                if (ipAddress.IsIPv6LinkLocal || (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80))
-                {
-                    return true;
-                }
-
-                // fec0::/10 (site-local) or ff00::/8 (multicast)
-                if (ipAddress.IsIPv6SiteLocal || ipAddress.IsIPv6Multicast || bytes[0] == 0xFF)
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
     }
 }

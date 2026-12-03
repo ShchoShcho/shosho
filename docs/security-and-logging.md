@@ -1,80 +1,97 @@
 # Журналювання, обробка помилок і безпека (Завдання №9)
 
-Документ узагальнює архітектуру журналювання, стратегію обробки помилок і валідації, результати базового аудиту безпеки WPF-застосунку **ShoSho** (.NET 10, EF Core + SQLite, MVVM) та сценарій демонстрації на захисті.
+Документ узагальнює архітектуру журналювання, стратегію обробки виключних ситуацій, централізовану валідацію вхідних даних, роботу з конфігурацією/секретами, результати базового аудиту безпеки WPF-застосунку **ShoSho** (.NET 10, EF Core + SQLite, MVVM) та сценарій демонстрації на захисті.
 
 ---
 
 ## 1. Архітектура журналювання та рівні логів
 
-Журналювання в ShoSho побудоване навколо стандартної абстракції `Microsoft.Extensions.Logging` (`ILogger` / `ILogger<T>`), що дозволяє ізолювати бізнес-логіку та сервіси від конкретного провайдера запису (файловий журнал у `%LocalAppData%\ShoSho\logs\`, Debug/Console output тощо) та зручно тестувати фіксацію подій через підставні реалізації `ILogger`.
+Журналювання в ShoSho реалізоване на базі **Serilog** (`Serilog.Extensions.Logging`, `Serilog.Sinks.File`, `Serilog.Sinks.Debug`), інтегрованого в стандартну абстракцію `Microsoft.Extensions.Logging` (`ILogger` / `ILogger<T>` / `ILoggerFactory`) у DI-контейнері (`src/ShoSho.UI/App.xaml.cs`).
 
-### Принципи журналювання
-- **Структуровані шаблони повідомлень**: параметри передаються як іменовані властивості (`{Url}`, `{StatusCode}`, `{ContentType}`, `{ContentLength}`, `{MaxBytes}`), а не через інтерполяцію рядків.
-- **Відсутність «німих» збоїв**: у `ImageCacheService.GetLocalPosterAsync(string webUrl, ILogger? logger = null)` прибрано порожній блок `catch`; кожен очікуваний тип винятку та кожна відмова валідації фіксується з контекстом.
-- **Захист конфіденційності в логах**: у журнал не записуються секрети, паролі чи персональні дані — лише технічний контекст операції (URL, код HTTP-відповіді, розмір, тип винятку).
+### Конфігурація журналу
+- **Шлях зберігання**: `%LOCALAPPDATA%\ShoSho\logs\shosho-YYYYMMDD.log` (поруч із локальною БД `shosho.db`).
+- **Ротація та ліміти**: щоденна ротація (`RollingInterval.Day`), ліміт розміру файлу **5 МБ** (`rollOnFileSizeLimit: true`), зберігання останніх **14 файлів** (`retainedFileCountLimit: 14`).
+- **Керування рівнями**: налаштовується у `src/ShoSho.UI/appsettings.json` (`Logging:LogLevel:Default = Information`, `Microsoft.EntityFrameworkCore = Warning`).
+- **Формат запису**: `{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}`.
+- **Приватність логів**: у журнал не записуються секрети, повні рядки підключення з обліковими даними чи вміст особистих нотаток/відгуків користувача — фіксуються лише технічні ідентифікатори (`ItemId`, назва категорії, URL, HTTP-статус, тип винятку).
 
 ### Використання рівнів логів
 
 | Рівень | Призначення у ShoSho | Приклади подій |
 | --- | --- | --- |
-| `Debug` / `Trace` | Діагностика під час розробки | Попадання в кеш обкладинок, деталі фільтрації та сортування |
-| `Information` | Нормальний життєвий цикл застосунку | Запуск `App`, застосування міграцій SQLite, успішне створення/оновлення/видалення медіазапису |
-| `Warning` | Відновлювані збої та спрацювання захисних обмежень | Відхилення небезпечного URL (SSRF), заборонений `Content-Type`, перевищення ліміту 5 МБ, невалідні magic bytes, `HttpRequestException`, `TaskCanceledException`, `IOException`, `UnauthorizedAccessException` у `ImageCacheService` |
-| `Error` | Помилки виконання користувацьких операцій | Збій збереження/читання у SQLite (`DbUpdateException`, `SqliteException`), помилка запису `categories.json` |
-| `Critical` | Необроблені фатальні збої застосунку | Глобальні винятки `DispatcherUnhandledException` / `AppDomain.UnhandledException`, неможливість ініціалізувати БД під час запуску |
+| `Debug` | Діагностика під час розробки | Вивід у Debug sink під час запуску з IDE |
+| `Information` | Життєвий цикл і ключові бізнес-операції | Старт і завершення `App`, завантаження БД (`Items count`), створення/оновлення/видалення карток (`ItemId`), зміна статусу, збереження відгуку, створення/видалення категорій |
+| `Warning` | Помилки валідації, відновлювані збої, спрацювання захисних правил | Відхилення невалідного введення (`InputValidator`, `ReviewRules`), блокування SSRF/небезпечного URL, заборонений `Content-Type`, перевищення 5 МБ, невалідні magic bytes, мережеві помилки `ImageCacheService`, пошкоджений або завеликий `categories.json` |
+| `Error` | Збої користувацьких операцій і I/O | `DbUpdateException` / `SqliteException` у `MainViewModel` і `ItemDetailsViewModel`, помилки I/O у `CategoryStore`, неперехоплені винятки UI-потоку (`DispatcherUnhandledException`) та `UnobservedTaskException` |
+| `Fatal` | Критичні збої запуску чи домену застосунку | Фатальний збій під час `App.OnStartup`, неперехоплений виняток `AppDomain.CurrentDomain.UnhandledException` |
 
 ---
 
-## 2. Стратегія обробки помилок і валідації
+## 2. Стратегія обробки виключних ситуацій
 
-### Багаторівнева валідація даних
-1. **Рівень UI (форми введення)**:
-   - `AddItemWindow`: обов'язковість поля «Назва», перевірка діапазону оцінки `1–5` для завершених записів, обмеження довжини кожного тегу до 50 символів.
-   - `ItemDetailsViewModel`: перевірка довжини назви (до 255 символів), опису та відгуку (до 2000 символів), `PosterUrl` (до 1000 символів), оцінки `1–5`, довжини тегів (до 50 символів), а також блокування повторного збереження/видалення (`IsSaving`).
-   - `CreateCategoryWindow`: заборона порожніх і дублюючих назв категорій (без урахування регістру).
-2. **Доменний рівень (`ShoSho.Core`)**:
-   - `ReviewRules.ValidateChange(...)`: інваріанти оцінки (`1–5`), довжини відгуку (`≤ 2000`) та заборона зміни оцінки/відгуку для незавершеного медіа (`Status != "Вже всьо"`).
-   - `MainViewModel.ResolveTagsAsync(...)`: нормалізація, дедуплікація та перевірка довжини тегів.
-3. **Рівень інфраструктури та БД (`ShoSho.Infrastructure`)**:
-   - Обмеження EF Core у `ShoShoDbContext.OnModelCreating` (`IsRequired`, `HasMaxLength`, унікальний індекс на `Tags.Name`, каскадне видалення `Review`).
-   - Захист від Path Traversal у `ShoShoDbContext.Configure(...)`: будь-який відносний шлях `DataSource` перевіряється після `Path.GetFullPath(rawDataSource, dataDirectory)`, і при виході за межі `%LocalAppData%\ShoSho\` викидається `ArgumentException`.
-4. **Рівень зовнішніх ресурсів (`ImageCacheService`)**:
-   - Валідація схеми й хоста URL (`IsSafeImageUrl`), перевірка редиректів (до 3 переходів із повторною валідацією `Location`), контроль `Content-Type`, жорсткий ліміт 5 МБ (за заголовком `Content-Length` і під час потокового читання) та перевірка сигнатур файлу (`IsValidImageHeader`).
-
-### Стратегія обробки винятків
-- **Конкретні винятки замість глухих `catch`**: у `ImageCacheService` окремо перехоплюються `HttpRequestException`, `TaskCanceledException`, `IOException` і `UnauthorizedAccessException`, логуються як `Warning` і повертається `null` (м'яка деградація UI до placeholder-обкладинки без аварійного завершення).
-- **Відокремлення технічних деталей від повідомлень користувачу**: повна інформація про виняток (повідомлення, `InnerException`, стек викликів) має потрапляти виключно в журнал (`ILogger`), тоді як у UI (`StatusMessage` / `ErrorMessage`) користувач має бачити зрозуміле локалізоване повідомлення без сирих `ex.Message`. У поточній версії `MainViewModel` і `ItemDetailsViewModel` ще містять прямий вивід `ex.Message` (зафіксовано в аудиті нижче для виправлення в межах частини обробки помилок UI).
+1. **Глобальні перехоплювачі (`src/ShoSho.UI/App.xaml.cs`)**:
+   - `DispatcherUnhandledException`: логує повний виняток (`Error`), показує користувачу дружній `MessageBox` без stack trace, встановлює `e.Handled = true`.
+   - `AppDomain.CurrentDomain.UnhandledException`: логує як `Fatal` із прапором `IsTerminating` і викликає `Log.CloseAndFlush()`.
+   - `TaskScheduler.UnobservedTaskException`: логує як `Error` і викликає `e.SetObserved()`.
+   - `OnStartup` обгорнутий у `try/catch` із резервною ініціалізацією логера (`EnsureFallbackLogging`), записом `Fatal` і коректним завершенням (`Shutdown(-1)`).
+   - `MainWindow.MainWindow_Loaded` (`src/ShoSho.UI/MainWindow.xaml.cs`) обгорнутий у `try/catch` із логуванням `Error` і дружнім повідомленням.
+2. **Розмежування бізнес-правил і системних помилок (`MainViewModel`, `ItemDetailsViewModel`)**:
+   - Очікувані порушення бізнес-правил (`ArgumentException` з `ReviewRules` або `InputValidator`) логуються як `Warning` і показують користувачу зрозумілу підказку.
+   - Системні збої (`DbUpdateException`, `SqliteException`, `IOException`, несподівані `Exception`) логуються з повним винятком як `Error`, а в UI (`StatusMessage` / `ErrorMessage`) виводиться лише узагальнене локалізоване повідомлення без сирих `ex.Message` чи `InnerException`.
+3. **Надійність файлових і мережевих сервісів**:
+   - `CategoryStore` (`src/ShoSho.UI/CategoryStore.cs`): прибрано мовчазні `catch`, додано логування `JsonException` / `IOException` / `UnauthorizedAccessException`, обмеження розміру файлу 1 МБ, фільтрацію невалідних записів і **атомарний запис** через `categories.json.tmp` → `File.Move(..., overwrite: true)`.
+   - `ImageCacheService` (`src/ShoSho.UI/Services/ImageCacheService.cs`): окрема обробка `HttpRequestException`, `TaskCanceledException`, `IOException`, `UnauthorizedAccessException` із записом `Warning` у журнал та м'якою деградацією до placeholder-обкладинки.
 
 ---
 
-## 3. Аудит безпеки проєкту
+## 3. Централізована валідація вхідних даних
+
+Єдина точка правди винесена в доменний шар — `src/ShoSho.Core/Services/InputValidator.cs` (разом із `ReviewRules.cs`) і використовується у `AddItemWindow`, `CreateCategoryWindow`, `ItemDetailsViewModel` та `MainViewModel`:
+
+- **Назва (`Title`)**: обов'язкова, після `Trim()` від 1 до 255 символів.
+- **Опис / нотатка (`Description`) та відгук (`ReviewText`)**: до 2000 символів.
+- **Оцінка (`Rating`)**: `null` або ціле число `1..5` + інваріант `ReviewRules` (редагувати оцінку/відгук можна лише для статусу «Вже всьо»).
+- **Теги (`Tags`)**: кожен тег ≤ 50 символів, максимум 20 тегів на одну картку.
+- **Адреса обкладинки (`PosterUrl`)**: опціональна; до 1000 символів, без керуючих символів, абсолютний `http://` або `https://` URL, який проходить анти-SSRF перевірку `InputValidator.IsSafeExternalHttpUrl(...)` (заборонені `file://`, `javascript:`, `localhost`, `*.local`, loopback і приватні/link-local IP).
+- **Категорії (`CategoryName`, `CategoryIcon`)**: назва 1..50 символів, без керуючих символів, унікальна без урахування регістру; іконка до 10 символів без керуючих символів.
+
+---
+
+## 4. Аудит безпеки та виконані заходи
 
 ### Таблиця перевірених ризиків
 
-| Перевірений ризик безпеки | Де перевірено | Статус | Виконані заходи / Рекомендації |
+| Перевірений ризик безпеки | Де перевірено | Статус | Виконані заходи |
 | --- | --- | --- | --- |
-| **SSRF** (звернення до локальних файлів, `localhost`, приватних/link-local мереж, cloud metadata) | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Реалізовано `IsSafeImageUrl(string? url)`: дозволено лише абсолютні `http://` та `https://`; заборонено `file://`, `ftp://`, `javascript:`, `data:` тощо; заблоковано `localhost`, `*.localhost`, `*.local`, loopback (`127.0.0.0/8`, `::1`, IPv4-mapped `::ffff:127.0.0.1`), `0.0.0.0/8`, приватні й link-local діапазони (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, multicast/reserved). Вимкнено `AllowAutoRedirect` і додано перевірку кожного редиректу (макс. 3). Покрито unit-тестами. |
-| **DoS при завантаженні обкладинок** (вичерпання ОЗП або диска великими/нескінченними відповідями) | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Замінено `GetByteArrayAsync` на `GetAsync(uri, HttpCompletionOption.ResponseHeadersRead)`. Додано перевірку `Content-Length > 5 МБ` до читання тіла та потокове читання у буфер із жорстким лімітом `MaxImageSizeBytes = 5 * 1024 * 1024` (5 МБ) і таймаутом `HttpClient` 10 с. |
-| **Підміна типу файлу** (збереження HTML/скриптів/EXE під виглядом `.jpg`) | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Додано перевірку HTTP-заголовка `Content-Type` (`IsAllowedContentType`: лише `image/jpeg`, `image/png`, `image/webp`, `image/gif`) та перевірку magic bytes перед записом на диск (`IsValidImageHeader`: JPEG `FF D8 FF`, PNG `89 50 4E 47`, WEBP `RIFF....WEBP`, GIF `GIF8`). Файл не записується на диск до проходження всіх перевірок. Покрито unit-тестами (включно з текстом та EXE-заголовком `MZ`). |
-| **Застарілий алгоритм хешування MD5 → SHA256** | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Замінено `MD5.HashData` на `SHA256.HashData` для генерації імені файлу в кеші. Повторний пошук по `src/` підтвердив 0 залишкових згадок `MD5` та `SHA1`. |
-| **SQL-ін'єкції** (сирі SQL-запити) | Увесь `src/` (`ShoSho.Core`, `ShoSho.Infrastructure`, `ShoSho.UI`) | **Перевірено (ризик не виявлено)** | Статичний пошук `FromSqlRaw`, `ExecuteSqlRaw`, `FromSql`, `ExecuteSql` по `src/` дав **0 збігів**. Усі runtime-запити виконуються через параметризований EF Core LINQ. Єдині виклики `migrationBuilder.Sql(...)` містяться у файлах міграцій EF Core і використовують статичний DDL/DML без користувацького вводу. |
-| **Path Traversal у шляху до БД SQLite** (`../../evil.db`) | `src/ShoSho.Infrastructure/Data/ShoShoDbContext.cs` | **Усунено** | У `ShoShoDbContext.Configure(...)` для всіх неповних (відносних) шляхів (`!Path.IsPathFullyQualified(rawDataSource)`) перевіряється, що `Path.GetFullPath(rawDataSource, dataDirectory)` починається з нормалізованого `dataDirectory` із кінцевим роздільником каталогу (`\` — захист також від префіксного обходу на кшталт `../ShoShoEvil/evil.db`). При спробі виходу викидається `ArgumentException` ще до виклику `Directory.CreateDirectory`. Збережено сумісність із `:memory:` та абсолютними шляхами у `%TEMP%` (`ShoSho.SqliteSmoke`). Покрито unit-тестами. |
-| **Секрети в коді та небезпечна десеріалізація** | Увесь `src/` (`appsettings.json`, `CategoryStore.cs`, `.cs`/`.xaml`/`.json`) | **Перевірено (ризик не виявлено)** | Пошук `BinaryFormatter`, `TypeNameHandling`, `SoapFormatter`, `NetDataContractSerializer` у `src/` дав **0 збігів**; `CategoryStore` використовує безпечний `System.Text.Json.JsonSerializer` зі строго типізованим `List<CustomCategory>`. Пошук захардкоджених `Password`, `Secret`, `ApiKey`, `Token`, `PrivateKey`, `Bearer` у `src/` дав **0 збігів** (`appsettings.json` містить лише локальний рядок `Data Source=shosho.db`). |
-| **Вразливості та застарілі залежності NuGet** | `ShoSho.slnx` (усі 6 проєктів, включно з транзитивними пакетами) | **Перевірено (0 вразливостей; 1 застарілий тест-пакет)** | Команда `dotnet list ShoSho.slnx package --vulnerable --include-transitive` показала **0 вразливих пакетів**. Команда `dotnet list ShoSho.slnx package --deprecated` показала 0 застарілих пакетів у production-проєктах і 1 застарілий тестовий пакет `xunit 2.5.3` у `ShoSho.Tests` (рекомендація на майбутнє: оновити тестовий стек до `xunit.v3` окремим завданням). Повний вивід наведено нижче. |
-| **Витік `ex.Message` / `InnerException` у UI** | `src/ShoSho.UI/ViewModels/MainViewModel.cs` (рядки 197, 251, 335, 389, 416, 546, 601), `src/ShoSho.UI/ViewModels/ItemDetailsViewModel.cs` (рядки 112, 141) | **Виявлено (до виправлення в модулі UI error-handling)** | У `ImageCacheService` витоку технічних винятків у UI немає (помилки логуються в `ILogger` як `Warning`). У 7 блоках `catch` у `MainViewModel` і 2 блоках у `ItemDetailsViewModel` наразі відображається сирий `ex.Message` / `ex.InnerException?.Message`. Рекомендовано в паралельній частині завдання №9 (модуль UI/ViewModel) замінити їх на дружні повідомлення для користувача з логуванням повної інформації про виняток через `ILogger`. |
+| **SSRF і небезпечні URL-схеми** (`file://`, `localhost`, приватні/link-local мережі, cloud metadata) | `src/ShoSho.Core/Services/InputValidator.cs`, `src/ShoSho.UI/Services/ImageCacheService.cs`, `src/ShoSho.UI/ViewModels/MainViewModel.cs` | **Усунено** | Реалізовано єдину перевірку `InputValidator.IsSafeExternalHttpUrl(...)`: дозволено лише `http://` і `https://`; заблоковано `file://`, `ftp://`, `javascript:`, `data:`, `localhost`, `*.localhost`, `*.local`, loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`), `0.0.0.0/8`, приватні/link-local діапазони (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, multicast/reserved). Перевірка діє на формі введення, у `ImageCacheService` (включно з редиректами до 3 переходів при `AllowAutoRedirect = false`) та при завантаженні старих записів із БД у `MainViewModel.CachePosterAsync` (небезпечний URL очищається, щоб WPF не завантажував його напряму). |
+| **DoS при завантаженні обкладинок** (вичерпання ОЗП або диска) | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Замінено `GetByteArrayAsync` на `GetAsync(..., HttpCompletionOption.ResponseHeadersRead)` із перевіркою `Content-Length`, потоковим читанням із лімітом `MaxImageSizeBytes = 5 МБ` та таймаутом 10 с. |
+| **Підміна типу файлу** (HTML/скрипти/EXE під виглядом зображення) | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | Перевіряються `Content-Type` (`image/jpeg`, `image/png`, `image/webp`, `image/gif`) та сигнатури файлу `IsValidImageHeader` (magic bytes JPEG/PNG/WEBP/GIF) до запису на диск. |
+| **Застарілий хеш MD5 → SHA-256** | `src/ShoSho.UI/Services/ImageCacheService.cs` | **Усунено** | `MD5.HashData` замінено на `SHA256.HashData`. У `src/` 0 згадок `MD5.` та `SHA1.`. |
+| **SQL-ін'єкції** | Увесь `src/` | **Перевірено (ризик відсутній)** | Статичний пошук `FromSqlRaw` / `ExecuteSqlRaw` дав 0 збігів; усі runtime-запити параметризовані через EF Core LINQ. |
+| **Path Traversal у шляху до БД SQLite** (`../../evil.db`) | `src/ShoSho.Infrastructure/Data/ShoShoDbContext.cs` | **Усунено** | Для всіх відносних шляхів `DataSource` перевіряється, що нормалізований `Path.GetFullPath(...)` лишається всередині `%LocalAppData%\ShoSho\`; при спробі виходу викидається `ArgumentException`. Збережено сумісність із `:memory:` та абсолютними шляхами у smoke-тестах. |
+| **Секрети у відкритому коді та конфігурація** | `src/ShoSho.UI/App.xaml.cs`, `src/ShoSho.UI/appsettings.json`, `.gitignore` | **Усунено / Перевірено** | Підключено ланцюжок `appsettings.json` → `appsettings.Local.json` → `AddUserSecrets<App>` → `AddEnvironmentVariables("SHOSHO_")`. Оновлено `Microsoft.Extensions.Configuration.UserSecrets` до `10.0.0`. У `.gitignore` виключені `.env`, `appsettings.Local.json`, `*.key`, `*.pfx`, `*.db`, `logs/`. Статичний пошук захардкоджених секретів у `src/` дав 0 збігів. |
+| **Небезпечна десеріалізація та пошкодження `categories.json`** | `src/ShoSho.UI/CategoryStore.cs` | **Усунено / Перевірено** | Використовується типізований `System.Text.Json` (0 згадок `BinaryFormatter`/`TypeNameHandling`), додано ліміт 1 МБ, фільтрацію невалідних записів і атомарний запис через `.tmp`. |
+| **Витік технічних винятків (`ex.Message` / stack trace) у UI** | `src/ShoSho.UI/ViewModels/MainViewModel.cs`, `ItemDetailsViewModel.cs`, `App.xaml.cs`, `MainWindow.xaml.cs` | **Усунено** | Усі блоки `catch` для системних/БД/I/O винятків пишуть повний виняток у Serilog (`Error`/`Fatal`), а в UI відображається лише дружнє локалізоване повідомлення. Покрито unit- та UI-smoke тестами. |
+| **Вразливі та застарілі залежності NuGet** | `ShoSho.slnx` (усі 6 проєктів, включно з транзитивними) | **Перевірено (0 вразливостей)** | `dotnet list ShoSho.slnx package --vulnerable --include-transitive` показав **0 вразливих пакетів** у всіх 6 проєктах. `--deprecated` показав 0 застарілих пакетів у production-проєктах (лише тестовий `xunit 2.5.3` у `ShoSho.Tests`, альтернатива `xunit.v3`). |
 
-### Реальний вивід перевірки NuGet-пакетів
+### Результати перевірки залежностей і тестів
 
-#### 1) Перевірка вразливих пакетів (включно з транзитивними)
 ```text
+> dotnet build ShoSho.slnx -c Release -p:TreatWarningsAsErrors=true
+Build succeeded. 0 Warning(s), 0 Error(s)
+
+> dotnet test ShoSho.Tests/ShoSho.Tests.csproj -c Release --no-build
+Passed! - Failed: 0, Passed: 170, Skipped: 0, Total: 170
+
+> dotnet run --project tests/ShoSho.SqliteSmoke -c Release --no-build
+PASS: SQLite migrations, reopen, CRUD, Unicode, UTC and ordering.
+PASS: upgrades from original SQLite, legacy tags and reviews preserve data; nullable ratings and cascade delete.
+
+> dotnet run --project tests/ShoSho.UiSmoke -c Release --no-build
+PASS: WPF XAML, combined filters, status persistence, review insert/update, rating sort, Ukrainian tag reuse and add dialog.
+PASS: detail metadata, all statuses, detached edits/cancel, validation, persistence, collection refresh and save failure.
+
 > dotnet list ShoSho.slnx package --vulnerable --include-transitive
-  Determining projects to restore...
-  All projects are up-to-date for restore.
-
-The following sources were used:
-   https://api.nuget.org/v3/index.json
-   C:\Program Files (x86)\Microsoft SDKs\NuGetPackages\
-
 The given project `ShoSho.Tests` has no vulnerable packages given the current sources.
 The given project `ShoSho.Core` has no vulnerable packages given the current sources.
 The given project `ShoSho.Infrastructure` has no vulnerable packages given the current sources.
@@ -83,78 +100,41 @@ The given project `ShoSho.SqliteSmoke` has no vulnerable packages given the curr
 The given project `ShoSho.UiSmoke` has no vulnerable packages given the current sources.
 ```
 
-#### 2) Перевірка застарілих пакетів
-```text
-> dotnet list ShoSho.slnx package --deprecated
-  Determining projects to restore...
-  All projects are up-to-date for restore.
-
-The following sources were used:
-   https://api.nuget.org/v3/index.json
-   C:\Program Files (x86)\Microsoft SDKs\NuGetPackages\
-
-Project `ShoSho.Tests` has the following deprecated packages
-   [net10.0-windows]: 
-   Top-level Package      Requested   Resolved   Reason(s)   Alternative      
-   > xunit                2.5.3       2.5.3      Legacy      xunit.v3 >= 0.0.0
-
-The given project `ShoSho.Core` has no deprecated packages given the current sources.
-The given project `ShoSho.Infrastructure` has no deprecated packages given the current sources.
-The given project `ShoSho.UI` has no deprecated packages given the current sources.
-The given project `ShoSho.SqliteSmoke` has no deprecated packages given the current sources.
-The given project `ShoSho.UiSmoke` has no deprecated packages given the current sources.
-```
-
 ---
 
-## 4. Сценарій демонстрації на захисті
+## 5. Сценарій демонстрації на захисті
 
-Нижче наведено послідовність кроків для швидкої та наочної демонстрації викладачу на захисті завдання №9.
-
-### Крок 1. Збірка без попереджень і запуск автоматичних тестів
+### Крок 1. Збірка, 170 unit-тестів і smoke-тести
 ```powershell
 dotnet build ShoSho.slnx -c Release -p:TreatWarningsAsErrors=true
-dotnet test ShoSho.Tests/ShoSho.Tests.csproj -c Release --no-build --verbosity normal
+dotnet test ShoSho.Tests/ShoSho.Tests.csproj -c Release --no-build
 dotnet run --project tests/ShoSho.SqliteSmoke -c Release --no-build
+dotnet run --project tests/ShoSho.UiSmoke -c Release --no-build
 ```
-**Що показати викладачу:**
-- `0 Warning(s), 0 Error(s)` при `TreatWarningsAsErrors=true`.
-- Успішне проходження тестів `ImageCacheServiceTests`:
-  - дозволені публічні `http://`/`https://` URL vs відхилені `file:///`, `ftp://`, `javascript:`, `localhost`, `*.local`, `127.0.0.1`, `::1`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.169.254`, `fc00::/7`, `fe80::/10`;
-  - валідація magic bytes (`JPEG`, `PNG`, `WEBP`, `GIF`) vs відхилення тексту й `MZ` (EXE);
-  - запис події рівня `Warning` у `ILogger` при передачі небезпечного URL;
-  - блокування path traversal (`../../evil.db`, `../ShoShoEvil/evil.db`, `\evil.db`) у `ShoShoDbContext.Configure` при збереженні роботи `:memory:` та `ShoSho.SqliteSmoke`.
+Показати викладачу покриття тестами: `InputValidatorTests` (граничні значення, URL, категорії), `ImageCacheServiceTests` (SSRF, magic bytes, Content-Type, path traversal у SQLite), `CategoryStoreTests` (атомарний запис, битий JSON, ліміт 1 МБ), `MainViewModelTests` (логування і приховування технічних помилок).
 
-### Крок 2. Демонстрація аудиту залежностей і статичної перевірки коду
+### Крок 2. Аудит безпеки залежностей і статичний пошук
 ```powershell
 dotnet list ShoSho.slnx package --vulnerable --include-transitive
-dotnet list ShoSho.slnx package --deprecated
-```
-Перевірка відсутності сирого SQL, `BinaryFormatter`, `MD5` та захардкоджених секретів у `src/`:
-```powershell
 Get-ChildItem -Path src -Recurse -File -Include *.cs,*.json |
   Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' } |
-  Select-String -Pattern 'FromSqlRaw|ExecuteSqlRaw|BinaryFormatter|TypeNameHandling|MD5\.|Password|ApiKey|Secret'
+  Select-String -Pattern 'FromSqlRaw|ExecuteSqlRaw|BinaryFormatter|TypeNameHandling|MD5\.|SHA1\.|Password|ApiKey|Secret|PrivateKey'
 ```
+Єдиний очікуваний збіг — `.AddUserSecrets<App>(optional: true)` у `App.xaml.cs`.
 
-### Крок 3. Демонстрація поведінки в UI та прикладів логів
-1. **Валідація форм у UI**:
-   - Відкрити вікно додавання картки (`AddItemWindow`), залишити «Назва» порожньою → кнопка «Зберегти» неактивна, поле підсвічується червоним.
-   - Обрати статус «Вже всьо» і ввести оцінку `9` → з'являється повідомлення «Оцінка має бути цілим числом від 1 до 5.».
-   - У вікні деталей (`ItemDetailsWindow`) ввести тег довший за 50 символів → блокування збереження з повідомленням «Тег має містити до 50 символів.».
-2. **Безпечне кешування обкладинок і приклади записів у журналі**:
-   - При спробі зберегти картку з небезпечним URL (наприклад, `http://127.0.0.1/poster.jpg` або `file:///C:/Windows/win.ini`) застосунок не падає і не виконує запит до внутрішніх ресурсів, а кеш-сервіс фіксує подію:
-     ```text
-     warn: ShoSho.UI.Services.ImageCacheService[0]
-           Rejected unsafe poster URL: http://127.0.0.1/poster.jpg
-     ```
-   - При спробі завантажити URL, що повертає HTML/EXE або файл понад 5 МБ, сервіс відхиляє відповідь без збереження на диск і записує:
-     ```text
-     warn: ShoSho.UI.Services.ImageCacheService[0]
-           Rejected poster with disallowed Content-Type 'text/html' from https://example.com/fake.jpg
-     warn: ShoSho.UI.Services.ImageCacheService[0]
-           Rejected poster with invalid image magic bytes from https://example.com/spoofed.jpg
-     warn: ShoSho.UI.Services.ImageCacheService[0]
-           Aborted poster download exceeding max size (5242880 bytes) from https://example.com/huge.jpg
-     ```
-   - Для валідної обкладинки показати каталог `%LocalAppData%\ShoSho\Cache`: ім'я кешованого файлу має довжину 64 hex-символи (SHA-256 замість 32-символьного MD5).
+### Крок 3. Жива демонстрація UI, обробки помилок та файлу журналу
+1. Запустити застосунок: `dotnet run --project src/ShoSho.UI`.
+2. **Валідація введення**:
+   - Спробувати додати картку з порожньою назвою → кнопка «Зберегти» заблокована, поле підсвічене червоним.
+   - Ввести `PosterUrl = http://127.0.0.1/poster.jpg` або `file:///C:/Windows/win.ini` → форма відхиляє введення зі зрозумілим повідомленням.
+   - Ввести оцінку `9` або тег > 50 символів → блокування збереження з підказкою.
+3. **Обробка помилок без аварійного падіння**:
+   - Зіпсувати `%APPDATA%\ShoSho\categories.json` (наприклад, `{ broken`) і перезапустити застосунок → програма запускається нормально, категорії не ламають UI, а в журналі з'являється запис `[WRN] [ShoSho.UI.Services.CategoryStore] Corrupted JSON in category store file`.
+4. **Показати реальний файл журналу** `%LOCALAPPDATA%\ShoSho\logs\shosho-YYYYMMDD.log`:
+   ```text
+   2026-12-04 00:50:12.104 +02:00 [INF] [ShoSho.UI.App] ShoSho application starting up.
+   2026-12-04 00:50:12.482 +02:00 [INF] [ShoSho.UI.ViewModels.MainViewModel] Database loaded successfully. Items count: 5
+   2026-12-04 00:51:03.911 +02:00 [WRN] [ShoSho.UI.Services.ImageCacheService] Rejected unsafe poster URL: http://127.0.0.1/poster.jpg
+   2026-12-04 00:51:20.220 +02:00 [WRN] [ShoSho.UI.Services.CategoryStore] Corrupted JSON in category store file: C:\Users\...\AppData\Roaming\ShoSho\categories.json
+   2026-12-04 00:52:01.005 +02:00 [INF] [ShoSho.UI.App] ShoSho application shutting down.
+   ```

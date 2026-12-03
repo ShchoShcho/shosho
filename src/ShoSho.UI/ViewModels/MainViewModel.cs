@@ -24,6 +24,9 @@ public partial class MainViewModel : ObservableObject
 {
     private readonly IDbContextFactory<ShoShoDbContext> _dbContextFactory;
     private readonly ILogger<MainViewModel> _logger;
+    private readonly ILoggerFactory? _loggerFactory;
+    private readonly ILogger _categoryStoreLogger;
+    private readonly ILogger _imageCacheLogger;
 
 
     [ObservableProperty]
@@ -93,10 +96,14 @@ public partial class MainViewModel : ObservableObject
 
     public MainViewModel(
         IDbContextFactory<ShoShoDbContext> dbContextFactory,
-        ILogger<MainViewModel>? logger = null)
+        ILogger<MainViewModel>? logger = null,
+        ILoggerFactory? loggerFactory = null)
     {
         _dbContextFactory = dbContextFactory;
-        _logger = logger ?? NullLogger<MainViewModel>.Instance;
+        _loggerFactory = loggerFactory;
+        _logger = logger ?? loggerFactory?.CreateLogger<MainViewModel>() ?? NullLogger<MainViewModel>.Instance;
+        _categoryStoreLogger = loggerFactory?.CreateLogger("ShoSho.UI.Services.CategoryStore") ?? _logger;
+        _imageCacheLogger = loggerFactory?.CreateLogger("ShoSho.UI.Services.ImageCacheService") ?? _logger;
         BuildCategories();
     }
     public MainViewModel()
@@ -164,7 +171,7 @@ public partial class MainViewModel : ObservableObject
         Categories.Add(new CategoryFilter("Усі враження", "🗂", null));
         foreach (var (name, icon, type) in BuiltIn)
             Categories.Add(new CategoryFilter(name, icon, type));
-        foreach (var c in CategoryStore.Load())
+        foreach (var c in CategoryStore.Load(_categoryStoreLogger))
             Categories.Add(new CategoryFilter(c.Name, c.Icon, c.Name, isCustom: true));
 
         SelectedCategory = Categories[0];
@@ -206,8 +213,9 @@ public partial class MainViewModel : ObservableObject
 
         try
         {
-            CategoryStore.Save(Categories.Where(c => c.IsCustom)
-                .Select(c => new CustomCategory(c.Name, c.Icon)));
+            CategoryStore.Save(
+                Categories.Where(c => c.IsCustom).Select(c => new CustomCategory(c.Name, c.Icon)),
+                _categoryStoreLogger);
             _logger.LogInformation("Custom category created: {CategoryName}", category.Name);
             StatusMessage = $"Категорію «{category.Name}» створено.";
         }
@@ -264,8 +272,9 @@ public partial class MainViewModel : ObservableObject
                 SelectedCategory = Categories[0];
 
             Categories.Remove(category);
-            CategoryStore.Save(Categories.Where(c => c.IsCustom)
-                .Select(c => new CustomCategory(c.Name, c.Icon)));
+            CategoryStore.Save(
+                Categories.Where(c => c.IsCustom).Select(c => new CustomCategory(c.Name, c.Icon)),
+                _categoryStoreLogger);
 
             RefreshCategoryCounts();
             RefreshTagOptions();
@@ -552,7 +561,8 @@ public partial class MainViewModel : ObservableObject
                     _logger.LogError(ex, "Error while deleting media item {ItemId}", draft.Id);
                     throw;
                 }
-            }
+            },
+            logger: _loggerFactory?.CreateLogger<ItemDetailsViewModel>()
         );
     }
 
@@ -778,11 +788,37 @@ public partial class MainViewModel : ObservableObject
         action();
     }
 
-    private static async Task CachePosterAsync(MediaItem item)
+    private async Task CachePosterAsync(MediaItem item)
     {
-        if (Uri.TryCreate(item.PosterUrl, UriKind.Absolute, out var uri) &&
-            (uri.Scheme == "http" || uri.Scheme == "https"))
-            item.PosterUrl = await ImageCacheService.GetLocalPosterAsync(item.PosterUrl!) ?? item.PosterUrl;
+        if (string.IsNullOrWhiteSpace(item.PosterUrl))
+            return;
+
+        var trimmed = item.PosterUrl.Trim();
+        var cacheFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ShoSho",
+            "Cache");
+        var normalizedCacheFolder = Path.GetFullPath(cacheFolder)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+
+        if (Path.IsPathFullyQualified(trimmed) &&
+            Path.GetFullPath(trimmed).StartsWith(normalizedCacheFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!ImageCacheService.IsSafeImageUrl(trimmed))
+        {
+            _imageCacheLogger.LogWarning(
+                "Cleared unsafe poster URL on media item {ItemId}: {Url}",
+                item.Id,
+                trimmed);
+            item.PosterUrl = null;
+            return;
+        }
+
+        item.PosterUrl = await ImageCacheService.GetLocalPosterAsync(trimmed, _imageCacheLogger) ?? trimmed;
     }
 
     public static async Task<List<Tag>> ResolveTagsAsync(ShoShoDbContext db, string text)
