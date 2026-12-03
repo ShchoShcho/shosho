@@ -29,7 +29,27 @@ public class ShoShoDbContext : DbContext
 
             var dataDirectory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShoSho");
-            connection.DataSource = Path.GetFullPath(connection.DataSource, dataDirectory);
+            var rawDataSource = connection.DataSource;
+            var resolvedPath = Path.GetFullPath(rawDataSource, dataDirectory);
+
+            if (!Path.IsPathFullyQualified(rawDataSource))
+            {
+                var normalizedDataDirectory = Path.GetFullPath(dataDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                var pathComparison = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                if (!resolvedPath.StartsWith(normalizedDataDirectory, pathComparison))
+                {
+                    throw new ArgumentException(
+                        "Relative SQLite database path cannot escape the application data directory.",
+                        nameof(connectionString));
+                }
+            }
+
+            connection.DataSource = resolvedPath;
             Directory.CreateDirectory(Path.GetDirectoryName(connection.DataSource)!);
         }
 
