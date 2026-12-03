@@ -1,25 +1,29 @@
-using ShoSho.UI.Services;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
-using System.Windows.Data;
 using System.Windows;
+using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ShoSho.Core.Models;
+using ShoSho.Core.Services;
 using ShoSho.Infrastructure.Data;
-using System.ComponentModel;
+using ShoSho.UI.Services;
 
 namespace ShoSho.UI.ViewModels;
 
 public partial class MainViewModel : ObservableObject
 {
     private readonly IDbContextFactory<ShoShoDbContext> _dbContextFactory;
+    private readonly ILogger<MainViewModel> _logger;
 
 
     [ObservableProperty]
@@ -87,9 +91,12 @@ public partial class MainViewModel : ObservableObject
 
     public IEnumerable<string> StatusFilters => new[] { "Усі" }.Concat(AvailableStatuses);
 
-    public MainViewModel(IDbContextFactory<ShoShoDbContext> dbContextFactory)
+    public MainViewModel(
+        IDbContextFactory<ShoShoDbContext> dbContextFactory,
+        ILogger<MainViewModel>? logger = null)
     {
         _dbContextFactory = dbContextFactory;
+        _logger = logger ?? NullLogger<MainViewModel>.Instance;
         BuildCategories();
     }
     public MainViewModel()
@@ -177,10 +184,21 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void CreateCategory()
     {
-        var taken = Categories.Select(c => c.Name).Concat(Categories.Where(c => c.TypeValue != null).Select(c => c.TypeValue!));
+        var taken = Categories.Select(c => c.Name)
+            .Concat(Categories.Where(c => c.TypeValue != null).Select(c => c.TypeValue!))
+            .ToList();
         var window = new CreateCategoryWindow(taken);
         if (Application.Current?.MainWindow is Window owner) window.Owner = owner;
         if (window.ShowDialog() != true) return;
+
+        var validationError = InputValidator.ValidateCategoryName(window.CategoryName, taken)
+            ?? InputValidator.ValidateCategoryIcon(window.CategoryIcon);
+        if (validationError != null)
+        {
+            _logger.LogWarning("Category creation validation failed: {ValidationError}", validationError);
+            StatusMessage = validationError;
+            return;
+        }
 
         var category = new CategoryFilter(window.CategoryName, window.CategoryIcon,
             window.CategoryName, isCustom: true);
@@ -190,11 +208,18 @@ public partial class MainViewModel : ObservableObject
         {
             CategoryStore.Save(Categories.Where(c => c.IsCustom)
                 .Select(c => new CustomCategory(c.Name, c.Icon)));
+            _logger.LogInformation("Custom category created: {CategoryName}", category.Name);
             StatusMessage = $"Категорію «{category.Name}» створено.";
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "I/O error while saving category {CategoryName}", category.Name);
+            StatusMessage = "Категорію створено, але не вдалося зберегти налаштування на диск. Деталі записано в журнал.";
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Категорію створено, але не збережено: {ex.Message}";
+            _logger.LogError(ex, "Unexpected error while saving category {CategoryName}", category.Name);
+            StatusMessage = "Категорію створено, але не вдалося зберегти зміни. Деталі записано в журнал.";
         }
 
         RefreshCategoryCounts();
@@ -244,11 +269,23 @@ public partial class MainViewModel : ObservableObject
 
             RefreshCategoryCounts();
             RefreshTagOptions();
+            _logger.LogInformation("Custom category deleted: {CategoryName} (moved items: {MovedCount})", category.Name, affectedItems.Count);
             StatusMessage = $"Категорію «{category.Name}» видалено.";
+        }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while deleting category {CategoryName}", category.Name);
+            StatusMessage = "Не вдалося видалити категорію через помилку бази даних. Деталі записано в журнал.";
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "I/O error while deleting category {CategoryName}", category.Name);
+            StatusMessage = "Не вдалося зберегти оновлений список категорій. Деталі записано в журнал.";
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Не вдалося видалити категорію: {ex.Message}";
+            _logger.LogError(ex, "Unexpected error while deleting category {CategoryName}", category.Name);
+            StatusMessage = "Не вдалося видалити категорію. Деталі записано в журнал.";
         }
     }
 
@@ -317,22 +354,37 @@ public partial class MainViewModel : ObservableObject
                 .OrderByDescending(m => m.CreatedAt)
                 .ToListAsync();
 
-            Items.Clear();
-
             foreach (var item in items)
             {
                 await CachePosterAsync(item);
-                Items.Add(item);
             }
-            RefreshCategoryCounts();
-            RefreshTagOptions();
-            ApplySorting();
-            StatusMessage = $"Завантажено карток: {Items.Count}";
+
+            await RunOnUiThreadAsync(() =>
+            {
+                Items.Clear();
+                foreach (var item in items)
+                    Items.Add(item);
+                RefreshCategoryCounts();
+                RefreshTagOptions();
+                ApplySorting();
+                StatusMessage = $"Завантажено карток: {Items.Count}";
+            });
+            _logger.LogInformation("Database loaded successfully. Items count: {ItemCount}", Items.Count);
+        }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while loading items");
+            StatusMessage = "Не вдалося підключитися до бази даних. Деталі записано в журнал.";
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "I/O error while loading items");
+            StatusMessage = "Помилка доступу до файлів під час завантаження. Деталі записано в журнал.";
         }
         catch (Exception ex)
         {
-            StatusMessage =
-                $"Помилка підключення до БД: {ex.Message}";
+            _logger.LogError(ex, "Unexpected error while loading items");
+            StatusMessage = "Не вдалося завантажити дані. Деталі записано в журнал.";
         }
         finally
         {
@@ -353,6 +405,23 @@ public partial class MainViewModel : ObservableObject
         // Якщо користувач натиснув «Зберегти» у модальному вікні
         if (addWindow.ShowDialog() == true)
         {
+            var isCompleted = addWindow.Status == MediaStatusExtensions.Completed;
+            var validationError = InputValidator.ValidateMediaItem(
+                addWindow.ItemTitle,
+                addWindow.Note,
+                isCompleted ? addWindow.Review : null,
+                isCompleted ? addWindow.Rating : null,
+                addWindow.Tags,
+                addWindow.PosterUrl);
+
+            if (validationError != null)
+            {
+                _logger.LogWarning("Validation failed while creating media item: {ValidationError}", validationError);
+                StatusMessage = validationError;
+                return;
+            }
+
+            var itemId = Guid.NewGuid();
             try
             {
                 IsLoading = true;
@@ -360,7 +429,7 @@ public partial class MainViewModel : ObservableObject
 
                 var newItem = new MediaItem
                 {
-                    Id = Guid.NewGuid(),
+                    Id = itemId,
                     Title = addWindow.ItemTitle,
                     Type = addWindow.MediaType,
                     Status = addWindow.Status,
@@ -372,21 +441,41 @@ public partial class MainViewModel : ObservableObject
 
                 await using var db = await _dbContextFactory.CreateDbContextAsync();
                 newItem.Tags = await ResolveTagsAsync(db, addWindow.Tags);
-                if (newItem.Status == MediaStatusExtensions.Completed)
+                if (isCompleted)
                     newItem.Review = new Review { MediaItemId = newItem.Id, Rating = addWindow.Rating, Text = addWindow.Review };
                 db.MediaItems.Add(newItem);
                 await db.SaveChangesAsync();
 
                 await CachePosterAsync(newItem);
                 // Додаємо картку на початок списку в UI
-                Items.Insert(0, newItem);
-                RefreshCategoryCounts();
-                RefreshTagOptions();
-                StatusMessage = $"Картку «{newItem.Title}» успішно збережено!";
+                await RunOnUiThreadAsync(() =>
+                {
+                    Items.Insert(0, newItem);
+                    RefreshCategoryCounts();
+                    RefreshTagOptions();
+                    StatusMessage = $"Картку «{newItem.Title}» успішно збережено!";
+                });
+                _logger.LogInformation("Media item created: {ItemId}", newItem.Id);
+            }
+            catch (ArgumentException ex)
+            {
+                _logger.LogWarning(ex, "Validation rule violation while creating media item {ItemId}", itemId);
+                StatusMessage = ex.Message;
+            }
+            catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+            {
+                _logger.LogError(ex, "Database error while creating media item {ItemId}", itemId);
+                StatusMessage = "Не вдалося зберегти картку в базу даних. Деталі записано в журнал.";
+            }
+            catch (IOException ex)
+            {
+                _logger.LogError(ex, "I/O error while creating media item {ItemId}", itemId);
+                StatusMessage = "Не вдалося зберегти картку через помилку читання або запису. Деталі записано в журнал.";
             }
             catch (Exception ex)
             {
-                StatusMessage = $"Не вдалося зберегти картку: {ex.Message}";
+                _logger.LogError(ex, "Unexpected error while creating media item {ItemId}", itemId);
+                StatusMessage = "Не вдалося зберегти картку. Деталі записано в журнал.";
             }
             finally
             {
@@ -411,9 +500,15 @@ public partial class MainViewModel : ObservableObject
             if (Application.Current?.MainWindow is Window owner) window.Owner = owner;
             window.ShowDialog();
         }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while opening details for item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося завантажити запис із бази даних. Деталі записано в журнал.";
+        }
         catch (Exception ex)
         {
-            StatusMessage = $"Не вдалося відкрити запис: {ex.Message}";
+            _logger.LogError(ex, "Unexpected error while opening details for item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося відкрити запис. Деталі записано в журнал.";
         }
     }
 
@@ -429,63 +524,103 @@ public partial class MainViewModel : ObservableObject
             SaveItemDetailsAsync,
             delete: async draft =>
             {
-                await using var deleteDb = await _dbContextFactory.CreateDbContextAsync();
-                var dbItem = await deleteDb.MediaItems.FindAsync(draft.Id);
-                if (dbItem != null)
+                try
                 {
-                    deleteDb.MediaItems.Remove(dbItem);
-                    await deleteDb.SaveChangesAsync();
-                }
+                    await using var deleteDb = await _dbContextFactory.CreateDbContextAsync();
+                    var dbItem = await deleteDb.MediaItems.FindAsync(draft.Id);
+                    if (dbItem != null)
+                    {
+                        deleteDb.MediaItems.Remove(dbItem);
+                        await deleteDb.SaveChangesAsync();
+                    }
 
-                var target = Items.FirstOrDefault(x => x.Id == draft.Id);
-                if (target != null)
+                    var target = Items.FirstOrDefault(x => x.Id == draft.Id);
+                    if (target != null)
+                    {
+                        Items.Remove(target);
+                    }
+                    RefreshCategoryCounts();
+                    RefreshTagOptions();
+
+                    ApplyFilter();
+                    ApplySorting();
+                    _logger.LogInformation("Media item deleted: {ItemId}", draft.Id);
+                    StatusMessage = $"Картку «{draft.Title}» успішно видалено.";
+                }
+                catch (Exception ex)
                 {
-                    Items.Remove(target);
+                    _logger.LogError(ex, "Error while deleting media item {ItemId}", draft.Id);
+                    throw;
                 }
-                RefreshCategoryCounts();
-                RefreshTagOptions();
-
-                ApplyFilter();
-                ApplySorting();
-                StatusMessage = $"Картку «{draft.Title}» успішно видалено.";
             }
         );
     }
 
     private async Task SaveItemDetailsAsync(ItemDetailsViewModel draft)
     {
-        await using var db = await _dbContextFactory.CreateDbContextAsync();
-        var stored = await db.MediaItems.Include(x => x.Tags).Include(x => x.Review)
-            .SingleAsync(x => x.Id == draft.Id);
-        ShoSho.Core.Services.ReviewRules.ValidateChange(draft.Status, draft.Rating, draft.ReviewText,
-            stored.Review?.Rating ?? stored.Rating, stored.Review?.Text ?? string.Empty);
-        var tags = await ResolveTagsAsync(db, draft.Tags);
-        stored.Title = draft.Title.Trim();
-        stored.Type = draft.MediaType;
-        stored.Status = draft.Status;
-        stored.PosterUrl = string.IsNullOrWhiteSpace(draft.PosterUrl) ? null : draft.PosterUrl.Trim();
-        stored.Description = draft.Description;
-        stored.Tags.Clear();
-        foreach (var tag in tags) stored.Tags.Add(tag);
-        stored.Rating = draft.Rating;
-        if (stored.Review != null)
+        var validationError = InputValidator.ValidateMediaItem(
+            draft.Title,
+            draft.Description,
+            draft.ReviewText,
+            draft.Rating,
+            draft.Tags,
+            draft.PosterUrl);
+
+        if (validationError != null)
         {
-            stored.Review.Rating = draft.Rating;
-            stored.Review.Text = draft.ReviewText;
+            _logger.LogWarning("Validation failed while updating media item {ItemId}: {ValidationError}", draft.Id, validationError);
+            throw new ArgumentException(validationError);
         }
-        else if (draft.Rating != null || !string.IsNullOrWhiteSpace(draft.ReviewText))
+
+        try
         {
-            stored.Review = new Review { MediaItemId = stored.Id, Rating = draft.Rating, Text = draft.ReviewText };
-            db.Reviews.Add(stored.Review);
+            await using var db = await _dbContextFactory.CreateDbContextAsync();
+            var stored = await db.MediaItems.Include(x => x.Tags).Include(x => x.Review)
+                .SingleAsync(x => x.Id == draft.Id);
+            ReviewRules.ValidateChange(draft.Status, draft.Rating, draft.ReviewText,
+                stored.Review?.Rating ?? stored.Rating, stored.Review?.Text ?? string.Empty);
+            var tags = await ResolveTagsAsync(db, draft.Tags);
+            stored.Title = draft.Title.Trim();
+            stored.Type = draft.MediaType;
+            stored.Status = draft.Status;
+            stored.PosterUrl = string.IsNullOrWhiteSpace(draft.PosterUrl) ? null : draft.PosterUrl.Trim();
+            stored.Description = draft.Description;
+            stored.Tags.Clear();
+            foreach (var tag in tags) stored.Tags.Add(tag);
+            stored.Rating = draft.Rating;
+            if (stored.Review != null)
+            {
+                stored.Review.Rating = draft.Rating;
+                stored.Review.Text = draft.ReviewText;
+            }
+            else if (draft.Rating != null || !string.IsNullOrWhiteSpace(draft.ReviewText))
+            {
+                stored.Review = new Review { MediaItemId = stored.Id, Rating = draft.Rating, Text = draft.ReviewText };
+                db.Reviews.Add(stored.Review);
+            }
+            await db.SaveChangesAsync();
+            await CachePosterAsync(stored);
+            await RunOnUiThreadAsync(() =>
+            {
+                var previous = Items.FirstOrDefault(x => x.Id == stored.Id);
+                if (previous != null) Items[Items.IndexOf(previous)] = stored;
+                RefreshCategoryCounts();
+                RefreshTagOptions();
+                ApplySorting();
+                StatusMessage = $"Зміни до «{stored.Title}» збережено.";
+            });
+            _logger.LogInformation("Media item updated: {ItemId}", stored.Id);
         }
-        await db.SaveChangesAsync();
-        await CachePosterAsync(stored);
-        var previous = Items.FirstOrDefault(x => x.Id == stored.Id);
-        if (previous != null) Items[Items.IndexOf(previous)] = stored;
-        RefreshCategoryCounts();
-        RefreshTagOptions();
-        ApplySorting();
-        StatusMessage = $"Зміни до «{stored.Title}» збережено.";
+        catch (ArgumentException ex)
+        {
+            _logger.LogWarning(ex, "Validation rule violation while updating media item {ItemId}", draft.Id);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error while updating media item {ItemId}", draft.Id);
+            throw;
+        }
     }
 
     // Оновлення статусу картки
@@ -534,16 +669,22 @@ public partial class MainViewModel : ObservableObject
                     };
                 }
 
+                _logger.LogInformation("Media item status updated: {ItemId}", item.Id);
                 StatusMessage =
                     $"Статус успішно змінено на «{item.Status}»";
 
                 ApplyFilter();
             }
         }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while updating status for media item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося оновити статус у базі даних. Деталі записано в журнал.";
+        }
         catch (Exception ex)
         {
-            StatusMessage =
-                $"Помилка оновлення: {ex.InnerException?.Message ?? ex.Message}";
+            _logger.LogError(ex, "Unexpected error while updating status for media item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося оновити статус. Деталі записано в журнал.";
         }
     }
 
@@ -556,9 +697,12 @@ public partial class MainViewModel : ObservableObject
         if (item == null || item.Review == null)
             return;
 
-        if (item.Review.Rating is < 1 or > 5 || item.Review.Text.Length > 2000)
+        var validationError = InputValidator.ValidateRating(item.Review.Rating)
+            ?? InputValidator.ValidateReviewText(item.Review.Text);
+        if (validationError != null)
         {
-            StatusMessage = "Оцінка має бути від 1 до 5, відгук — до 2000 символів.";
+            _logger.LogWarning("Review validation failed for media item {ItemId}: {ValidationError}", item.Id, validationError);
+            StatusMessage = validationError;
             return;
         }
 
@@ -571,7 +715,7 @@ public partial class MainViewModel : ObservableObject
                 .FirstOrDefaultAsync(r => r.MediaItemId == item.Id);
 
             var stored = await db.MediaItems.SingleAsync(m => m.Id == item.Id);
-            ShoSho.Core.Services.ReviewRules.ValidateChange(stored.Status, item.Review.Rating, item.Review.Text,
+            ReviewRules.ValidateChange(stored.Status, item.Review.Rating, item.Review.Text,
                 existingReview?.Rating ?? stored.Rating, existingReview?.Text ?? string.Empty);
 
             if (existingReview != null)
@@ -592,13 +736,24 @@ public partial class MainViewModel : ObservableObject
             await db.SaveChangesAsync();
 
             ApplySorting();
+            _logger.LogInformation("Media item review updated: {ItemId}", item.Id);
             StatusMessage =
                 $"Відгук для «{item.Title}» збережено!";
         }
+        catch (ArgumentException ex)
+        {
+            _logger.LogWarning(ex, "Review rule violation for media item {ItemId}", item.Id);
+            StatusMessage = ex.Message;
+        }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while saving review for media item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося зберегти відгук у базу даних. Деталі записано в журнал.";
+        }
         catch (Exception ex)
         {
-            StatusMessage =
-                $"Помилка збереження відгуку: {ex.InnerException?.Message ?? ex.Message}";
+            _logger.LogError(ex, "Unexpected error while saving review for media item {ItemId}", item.Id);
+            StatusMessage = "Не вдалося зберегти відгук. Деталі записано в журнал.";
         }
     }
 
@@ -611,6 +766,18 @@ public partial class MainViewModel : ObservableObject
         item.IsReviewSectionOpen = !item.IsReviewSectionOpen;
     }
 
+    private static async Task RunOnUiThreadAsync(Action action)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            await dispatcher.InvokeAsync(action);
+            return;
+        }
+
+        action();
+    }
+
     private static async Task CachePosterAsync(MediaItem item)
     {
         if (Uri.TryCreate(item.PosterUrl, UriKind.Absolute, out var uri) &&
@@ -620,9 +787,16 @@ public partial class MainViewModel : ObservableObject
 
     public static async Task<List<Tag>> ResolveTagsAsync(ShoShoDbContext db, string text)
     {
-        var names = text.Split(new[] { ',', '#' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => t.Trim().ToLowerInvariant()).Where(t => t.Length > 0).Distinct().ToList();
-        if (names.Any(t => t.Length > 50)) throw new ArgumentException("Тег має містити до 50 символів.");
+        var tagsError = InputValidator.ValidateTags(text);
+        if (tagsError != null)
+            throw new ArgumentException(tagsError);
+
+        var names = (text ?? string.Empty)
+            .Split(new[] { ',', '#' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => t.Trim().ToLowerInvariant())
+            .Where(t => t.Length > 0)
+            .Distinct()
+            .ToList();
         // SQLite lower() does not fold Ukrainian letters; compare names in .NET.
         var existing = await db.Tags.ToListAsync();
         return names.Select(name =>

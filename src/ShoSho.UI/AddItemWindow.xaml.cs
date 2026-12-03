@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using ShoSho.Core.Models;
+using ShoSho.Core.Services;
 
 namespace ShoSho.UI;
 
@@ -48,11 +49,15 @@ public partial class AddItemWindow : Window
 
     private bool ValidateTitle()
     {
-        bool isEmpty = string.IsNullOrWhiteSpace(ItemTitle);
+        var titleError = InputValidator.ValidateTitle(TitleInput.Text);
 
-        if (isEmpty)
+        if (titleError != null)
         {
-            if (TitleErrorText != null) TitleErrorText.Visibility = Visibility.Visible;
+            if (TitleErrorText != null)
+            {
+                TitleErrorText.Text = titleError;
+                TitleErrorText.Visibility = Visibility.Visible;
+            }
             TitleInput.BorderBrush = Brushes.IndianRed;
             if (SaveButton != null) SaveButton.IsEnabled = false;
             return false;
@@ -68,22 +73,53 @@ public partial class AddItemWindow : Window
 
     private void SaveClicked(object sender, RoutedEventArgs e)
     {
-        if (!ValidateTitle())
+        var titleError = InputValidator.ValidateTitle(TitleInput.Text);
+        if (titleError != null)
         {
-            ErrorText.Text = "Поле «Назва» є обов'язковим.";
+            ValidateTitle();
+            ErrorText.Text = titleError;
             return;
         }
-        if (Status == MediaStatusExtensions.Completed && !string.IsNullOrWhiteSpace(RatingInput.Text) &&
-            (Rating is null or < 1 or > 5))
+
+        var posterError = InputValidator.ValidatePosterUrl(PosterUrl);
+        if (posterError != null)
         {
-            ErrorText.Text = "Оцінка має бути цілим числом від 1 до 5.";
+            ErrorText.Text = posterError;
             return;
         }
-        if (Tags.Split(new[] { ',', '#' }).Any(t => t.Trim().Length > 50))
+
+        var tagsError = InputValidator.ValidateTags(Tags);
+        if (tagsError != null)
         {
-            ErrorText.Text = "Тег має містити до 50 символів.";
+            ErrorText.Text = tagsError;
             return;
         }
+
+        var noteError = InputValidator.ValidateDescription(Note);
+        if (noteError != null)
+        {
+            ErrorText.Text = noteError;
+            return;
+        }
+
+        if (Status == MediaStatusExtensions.Completed)
+        {
+            var ratingError = InputValidator.ValidateRatingInput(RatingInput.Text);
+            if (ratingError != null)
+            {
+                ErrorText.Text = ratingError;
+                return;
+            }
+
+            var reviewError = InputValidator.ValidateReviewText(Review);
+            if (reviewError != null)
+            {
+                ErrorText.Text = reviewError;
+                return;
+            }
+        }
+
+        ErrorText.Text = string.Empty;
         DialogResult = true;
     }
 }
