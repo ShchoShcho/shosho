@@ -94,7 +94,7 @@ internal static class Program
             draft.Tags = "затишок, новий";
             draft.Rating = 3;
             draft.ReviewText = "Оновлений відгук";
-            draft.PosterUrl = "pack://application:,,,/ShoSho.UI;component/Assets/placeholder.jpg";
+            draft.PosterUrl = "https://example.invalid/poster.jpg";
             var saved = false;
             draft.Saved += () => saved = true;
             vm.SelectedStatusFilter = MediaStatusExtensions.Completed;
@@ -132,8 +132,8 @@ internal static class Program
             }
             var failingDraft = new ItemDetailsViewModel(first, null, _ => throw new IOException("Test write failure"));
             Pump(failingDraft.SaveAsync());
-            Check(failingDraft.ErrorMessage.Contains("Test write failure") && !failingDraft.IsSaving,
-                "Save failure did not leave the draft available for retry.");
+            Check(failingDraft.ErrorMessage.Length > 0 && !failingDraft.ErrorMessage.Contains("Test write failure") && !failingDraft.IsSaving,
+                "Save failure did not show a friendly error message or left the draft unavailable for retry.");
             first.Review!.Text = "Спроба обійти перевірку через стару команду";
             Pump(vm.SaveReviewAsync(first));
             using (var db = factory.CreateDbContext())

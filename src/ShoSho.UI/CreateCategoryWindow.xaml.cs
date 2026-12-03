@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using ShoSho.Core.Services;
 
 namespace ShoSho.UI;
 
@@ -21,20 +22,21 @@ public partial class CreateCategoryWindow : Window
 
     private void Create_Click(object sender, RoutedEventArgs e)
     {
-        var name = NameBox.Text.Trim();
-
-        if (name.Length == 0)
+        var nameError = InputValidator.ValidateCategoryName(NameBox.Text, _existing);
+        if (nameError != null)
         {
-            ShowError("Введіть назву категорії.");
-            return;
-        }
-        if (_existing.Contains(name))
-        {
-            ShowError("Категорія з такою назвою вже існує.");
+            ShowError(nameError);
             return;
         }
 
-        CategoryName = name;
+        var iconError = InputValidator.ValidateCategoryIcon(IconBox.Text);
+        if (iconError != null)
+        {
+            ShowError(iconError);
+            return;
+        }
+
+        CategoryName = NameBox.Text.Trim();
         var icon = IconBox.Text.Trim();
         CategoryIcon = icon.Length == 0 ? "🏷" : icon;
         DialogResult = true;

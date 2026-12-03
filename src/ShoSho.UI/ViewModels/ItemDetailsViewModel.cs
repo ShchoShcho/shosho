@@ -1,8 +1,13 @@
+using System.IO;
+using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ShoSho.Core.Models;
 using ShoSho.Core.Services;
-using System.Windows;
 
 namespace ShoSho.UI.ViewModels;
 
@@ -10,6 +15,7 @@ public partial class ItemDetailsViewModel : ObservableObject
 {
     private readonly Func<ItemDetailsViewModel, Task> _save;
     private readonly Func<ItemDetailsViewModel, Task>? _delete;
+    private readonly ILogger<ItemDetailsViewModel> _logger;
     private readonly int? _originalRating;
     private readonly string _originalReviewText;
     public bool CanEditReview => ReviewRules.CanEdit(Status);
@@ -58,10 +64,11 @@ public partial class ItemDetailsViewModel : ObservableObject
     public event Action? Deleted;
 
     public ItemDetailsViewModel(
-        MediaItem item, 
-        string? coverSource, 
-        Func<ItemDetailsViewModel, Task> save, 
-        Func<ItemDetailsViewModel, Task>? delete = null)
+        MediaItem item,
+        string? coverSource,
+        Func<ItemDetailsViewModel, Task> save,
+        Func<ItemDetailsViewModel, Task>? delete = null,
+        ILogger<ItemDetailsViewModel>? logger = null)
     {
         Id = item.Id;
         CoverSource = coverSource;
@@ -79,6 +86,7 @@ public partial class ItemDetailsViewModel : ObservableObject
         Statuses = Enum.GetValues<MediaStatus>().Select(s => s.ToDisplayName()).Append(item.Status).Distinct().ToArray();
         _save = save;
         _delete = delete;
+        _logger = logger ?? NullLogger<ItemDetailsViewModel>.Instance;
     }
 
     [RelayCommand]
@@ -102,44 +110,85 @@ public partial class ItemDetailsViewModel : ObservableObject
         {
             IsSaving = true;
             ErrorMessage = string.Empty;
-            
+
             await _delete(this);
-            
+
+            _logger.LogInformation("Media item deleted: {ItemId}", Id);
             Deleted?.Invoke();
+        }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while deleting media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося видалити запис із бази даних. Деталі записано в журнал.";
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "I/O error while deleting media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося видалити запис через помилку читання або запису. Деталі записано в журнал.";
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Не вдалося видалити: {ex.InnerException?.Message ?? ex.Message}";
+            _logger.LogError(ex, "Unexpected error while deleting media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося видалити запис. Деталі записано в журнал.";
         }
-        finally 
-        { 
-            IsSaving = false; 
+        finally
+        {
+            IsSaving = false;
         }
     }
+
     [RelayCommand]
     public async Task SaveAsync()
     {
         if (IsSaving) return;
-        if (string.IsNullOrWhiteSpace(Title) || Title.Trim().Length > 255)
-        { ErrorMessage = "Введіть назву довжиною до 255 символів."; return; }
-        if (Description.Length > 2000 || ReviewText.Length > 2000 || PosterUrl.Length > 1000)
-        { ErrorMessage = "Нотатка та відгук — до 2000 символів, адреса обкладинки — до 1000."; return; }
-        if (Rating is < 1 or > 5)
-        { ErrorMessage = "Оцінка має бути від 1 до 5."; return; }
-        if (Tags.Split(new[] { ',', '#' }).Any(t => t.Trim().Length > 50))
-        { ErrorMessage = "Тег має містити до 50 символів."; return; }
+
+        var validationError = InputValidator.ValidateMediaItem(
+            Title,
+            Description,
+            ReviewText,
+            Rating,
+            Tags,
+            PosterUrl);
+
+        if (validationError != null)
+        {
+            _logger.LogWarning("Validation failed while saving media item {ItemId}: {ValidationError}", Id, validationError);
+            ErrorMessage = validationError;
+            return;
+        }
+
         try
         {
             ReviewRules.ValidateChange(Status, Rating, ReviewText, _originalRating, _originalReviewText);
             IsSaving = true;
             ErrorMessage = string.Empty;
             await _save(this);
+            _logger.LogInformation("Media item updated: {ItemId}", Id);
             Saved?.Invoke();
+        }
+        catch (ArgumentException ex)
+        {
+            _logger.LogWarning(ex, "Review rule validation failed for media item {ItemId}", Id);
+            ErrorMessage = ex.Message;
+        }
+        catch (Exception ex) when (ex is DbUpdateException or SqliteException)
+        {
+            _logger.LogError(ex, "Database error while saving media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося зберегти зміни в базу даних. Деталі записано в журнал.";
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "I/O error while saving media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося зберегти зміни через помилку читання або запису. Деталі записано в журнал.";
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Не вдалося зберегти: {ex.InnerException?.Message ?? ex.Message}";
+            _logger.LogError(ex, "Unexpected error while saving media item {ItemId}", Id);
+            ErrorMessage = "Не вдалося зберегти зміни. Деталі записано в журнал.";
         }
-        finally { IsSaving = false; }
+        finally
+        {
+            IsSaving = false;
+        }
     }
 }
