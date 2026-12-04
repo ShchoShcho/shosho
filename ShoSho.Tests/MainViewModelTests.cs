@@ -1,8 +1,10 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Moq;
 using ShoSho.Core.Models;
 using ShoSho.Infrastructure.Data;
@@ -163,5 +165,68 @@ public class MainViewModelTests
 
         Assert.Equal(targetCategory, viewModel.SelectedCategory);
         Assert.True(targetCategory.IsSelected);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WithUnsafePosterUrlInDatabase_ShouldClearPosterUrlAndLogWarning()
+    {
+        await using (var context = new ShoShoDbContext(_options))
+        {
+            context.MediaItems.Add(new MediaItem
+            {
+                Title = "Небезпечне посилання",
+                Status = MediaStatusExtensions.Planned,
+                Type = "Фільм",
+                PosterUrl = "http://127.0.0.1/secret.jpg"
+            });
+            await context.SaveChangesAsync();
+        }
+
+        var logger = new CapturingLogger<MainViewModel>();
+        var viewModel = new MainViewModel(_mockFactory.Object, logger);
+
+        await viewModel.InitializeAsync();
+
+        var loaded = Assert.Single(viewModel.Items);
+        Assert.Null(loaded.PosterUrl);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WhenDatabaseFails_ShouldHideTechnicalDetailsAndLogError()
+    {
+        var failingFactory = new Mock<IDbContextFactory<ShoShoDbContext>>();
+        failingFactory
+            .Setup(f => f.CreateDbContextAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Sensitive internal stack detail"));
+
+        var logger = new CapturingLogger<MainViewModel>();
+        var viewModel = new MainViewModel(failingFactory.Object, logger);
+
+        await viewModel.InitializeAsync();
+
+        Assert.DoesNotContain("Sensitive internal stack detail", viewModel.StatusMessage);
+        Assert.Contains("журнал", viewModel.StatusMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Exception is InvalidOperationException);
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, formatter(state, exception), exception));
+        }
     }
 }

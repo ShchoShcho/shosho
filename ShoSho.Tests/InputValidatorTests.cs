@@ -229,6 +229,11 @@ public class InputValidatorTests
     [InlineData("https:///missing-host")]
     [InlineData("not a url at all")]
     [InlineData("https://example.com/poster\n.jpg")]
+    [InlineData("http://localhost/poster.jpg")]
+    [InlineData("http://127.0.0.1/poster.jpg")]
+    [InlineData("http://192.168.1.1/poster.jpg")]
+    [InlineData("http://169.254.169.254/latest/meta-data/")]
+    [InlineData("http://[::1]/poster.jpg")]
     public void ValidatePosterUrl_WhenDisallowedSchemeOrInvalid_ReturnsError(string url)
     {
         Assert.NotNull(InputValidator.ValidatePosterUrl(url));

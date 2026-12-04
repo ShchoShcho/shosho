@@ -38,7 +38,7 @@ public partial class App : Application
             var configuration = BuildConfiguration();
             ConfigureLogging(configuration);
 
-            Log.Information("ShoSho application starting up.");
+            Log.ForContext<App>().Information("ShoSho application starting up.");
 
             var connectionString = configuration.GetConnectionString("DefaultConnection")
                 ?? ShoShoDbContext.DefaultConnectionString;
@@ -63,7 +63,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             EnsureFallbackLogging();
-            Log.Fatal(ex, "Fatal error during application startup.");
+            Log.ForContext<App>().Fatal(ex, "Fatal error during application startup.");
             ShowFriendlyErrorMessage("Не вдалося запустити застосунок. Деталі записано в журнал роботи програми.");
             Shutdown(-1);
         }
@@ -77,7 +77,7 @@ public partial class App : Application
 
         if (_isLoggerConfigured)
         {
-            Log.Information("ShoSho application shutting down.");
+            Log.ForContext<App>().Information("ShoSho application shutting down.");
         }
 
         _serviceProvider?.Dispose();
@@ -128,13 +128,14 @@ public partial class App : Application
         }
 
         Log.Logger = loggerConfiguration
-            .WriteTo.Debug()
+            .WriteTo.Debug(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}")
             .WriteTo.File(
                 path: logFilePath,
                 rollingInterval: RollingInterval.Day,
                 fileSizeLimitBytes: LogFileSizeLimitBytes,
                 rollOnFileSizeLimit: true,
-                retainedFileCountLimit: RetainedLogFileCount)
+                retainedFileCountLimit: RetainedLogFileCount,
+                outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj}{NewLine}{Exception}")
             .CreateLogger();
 
         _isLoggerConfigured = true;
@@ -195,7 +196,7 @@ public partial class App : Application
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
         EnsureFallbackLogging();
-        Log.Error(e.Exception, "Unhandled UI dispatcher exception.");
+        Log.ForContext<App>().Error(e.Exception, "Unhandled UI dispatcher exception.");
         ShowFriendlyErrorMessage("Сталася непередбачена помилка. Деталі записано в журнал роботи програми.");
         e.Handled = true;
     }
@@ -205,11 +206,11 @@ public partial class App : Application
         EnsureFallbackLogging();
         if (e.ExceptionObject is Exception ex)
         {
-            Log.Fatal(ex, "Unhandled AppDomain exception (IsTerminating={IsTerminating}).", e.IsTerminating);
+            Log.ForContext<App>().Fatal(ex, "Unhandled AppDomain exception (IsTerminating={IsTerminating}).", e.IsTerminating);
         }
         else
         {
-            Log.Fatal(
+            Log.ForContext<App>().Fatal(
                 "Unhandled AppDomain non-exception error: {ExceptionObject} (IsTerminating={IsTerminating}).",
                 e.ExceptionObject,
                 e.IsTerminating);
@@ -221,7 +222,7 @@ public partial class App : Application
     private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
         EnsureFallbackLogging();
-        Log.Error(e.Exception, "Unobserved task exception.");
+        Log.ForContext<App>().Error(e.Exception, "Unobserved task exception.");
         e.SetObserved();
     }
 
